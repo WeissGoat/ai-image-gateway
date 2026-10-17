@@ -225,6 +225,20 @@ class TestNovelAIProviderInit:
         await provider.close()
 
     @pytest.mark.asyncio
+    async def test_raw_client_sends_configured_headers(self):
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "test_token_123"},
+            settings={"headers": {"User-Agent": "browser-ua", "Origin": "https://novelai.net"}},
+        ))
+        await client.initialize()
+        try:
+            assert client._provider._client.headers["User-Agent"] == "browser-ua"
+            assert client._provider._client.headers["Origin"] == "https://novelai.net"
+        finally:
+            await client.close()
+
+    @pytest.mark.asyncio
     async def test_init_missing_auth(self, monkeypatch, tmp_path):
         monkeypatch.delenv("NAI_ACCESS_TOKEN", raising=False)
         monkeypatch.setenv("NAI_CLIENT_PY", str(tmp_path / "missing_client.py"))

@@ -57,6 +57,8 @@ class _NovelAITransportProvider:
         self._timeout: int = settings.get("timeout", 120)
         self._retry: int = settings.get("retry", 3)
         self._retry_interval: float | None = settings.get("retry_interval")
+        # 调用方附加的请求头（如 User-Agent / Origin），Authorization 仍由本类设置
+        self._headers: dict[str, str] = dict(settings.get("headers") or {})
 
     async def initialize(self) -> None:
         auth = self._config.auth
@@ -76,7 +78,7 @@ class _NovelAITransportProvider:
                 self.name,
                 "No valid auth config. Provide access_token, NAI_ACCESS_TOKEN, client_py_path, access_key, or username+password.",
             )
-        self._client = httpx.AsyncClient(timeout=self._timeout)
+        self._client = httpx.AsyncClient(timeout=self._timeout, headers=self._headers)
         logger.info("[NovelAI] Initialized raw transport")
 
     async def close(self) -> None:
