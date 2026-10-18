@@ -10,6 +10,8 @@ class NovelAIRawPayload(BaseModel):
     model: str
     action: str = "generate"
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # 官网前端每次出图都带这个开关（写死为 true，与是否在试用无关）
+    use_new_shared_trial: bool = True
 
 
 class RetryRecord(BaseModel):

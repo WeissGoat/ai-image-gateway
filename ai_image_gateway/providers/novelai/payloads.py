@@ -296,13 +296,13 @@ def build_params(
     defaults: NovelAIDefaults,
 ) -> dict[str, Any]:
     is_v5 = _is_v5_model(model)
-    is_v4_model = ("4" in model) and not is_v5
     if is_v5:
         # V5 强制 karras 调度器，不可使用 native
         scheduler = "karras"
 
     params: dict[str, Any] = {
-        "params_version": 3 if (is_v4_model or is_v5) else 1,
+        # 官网前端对所有模型都发 4
+        "params_version": 4,
         "width": width,
         "height": height,
         "scale": cfg,

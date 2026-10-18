@@ -13,6 +13,7 @@ from ...auth import resolve_novelai_access_token
 from ...config import ProviderConfig
 from ...contracts import NovelAIRawPayload, NovelAIRawResult, RetryRecord
 from ...errors import ProviderError, RateLimitError
+from .browser import BROWSER_HEADERS, trace_headers
 from .decode import extract_zip_images
 from .payloads import AUTH_URL, BASE_URL
 
@@ -57,8 +58,8 @@ class _NovelAITransportProvider:
         self._timeout: int = settings.get("timeout", 120)
         self._retry: int = settings.get("retry", 3)
         self._retry_interval: float | None = settings.get("retry_interval")
-        # 调用方附加的请求头（如 User-Agent / Origin），Authorization 仍由本类设置
-        self._headers: dict[str, str] = dict(settings.get("headers") or {})
+        # 默认按官网前端的请求头发；settings.headers 可以覆盖或追加，Authorization 仍由本类设置
+        self._headers: dict[str, str] = {**BROWSER_HEADERS, **dict(settings.get("headers") or {})}
 
     async def initialize(self) -> None:
         auth = self._config.auth
@@ -114,12 +115,13 @@ class _NovelAITransportProvider:
     ) -> NovelAIRawResult:
         assert self._client is not None
 
-        headers = {"Authorization": f"Bearer {self._access_token}"}
         retry_records: list[RetryRecord] = []
         last_error: Exception | None = None
 
         for attempt in range(1, self._retry + 1):
             try:
+                # 每次尝试都是一次新请求，和官网一样各带一个新的 correlation id
+                headers = {**trace_headers(), "Authorization": f"Bearer {self._access_token}"}
                 request_kwargs: dict[str, Any] = {
                     "headers": headers,
                     "timeout": self._timeout,
@@ -228,10 +230,11 @@ class _NovelAITransportProvider:
         return max(0.0, float(self._retry_interval))
 
     async def _login(self, access_key: str) -> str:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, headers=self._headers) as client:
             resp = await client.post(
                 f"{AUTH_URL}/user/login",
                 json={"key": access_key},
+                headers=trace_headers(),
             )
             if resp.status_code != 200:
                 raise ProviderError(self.name, f"Login failed: {resp.status_code} {resp.text}")

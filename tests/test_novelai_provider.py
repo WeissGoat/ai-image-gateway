@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import zipfile
 from unittest.mock import AsyncMock, patch, MagicMock
 
@@ -23,6 +24,7 @@ from ai_image_gateway.providers.novelai import (
     _prepare_inpaint_source_image,
 )
 from ai_image_gateway.providers.novelai.facade import NovelAIFacadeProvider
+from ai_image_gateway.providers.novelai.browser import BROWSER_HEADERS
 from ai_image_gateway.providers.novelai.raw_client import NovelAIRawClient
 from ai_image_gateway.schema import Capability, GenerateRequest, InpaintRequest
 from ai_image_gateway.contracts.raw import NovelAIRawPayload
@@ -235,8 +237,38 @@ class TestNovelAIProviderInit:
         try:
             assert client._provider._client.headers["User-Agent"] == "browser-ua"
             assert client._provider._client.headers["Origin"] == "https://novelai.net"
+            # 没覆盖的仍按官网前端的默认头发
+            assert client._provider._client.headers["Referer"] == "https://novelai.net/"
+            assert client._provider._client.headers["Sec-Fetch-Site"] == "same-site"
         finally:
             await client.close()
+
+    @pytest.mark.asyncio
+    async def test_raw_client_sends_browser_headers_and_new_trace_ids_per_attempt(self):
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "test_token_123"},
+            settings={"retry": 2},
+        ))
+        await client.initialize()
+        assert client._provider._client.headers["User-Agent"] == BROWSER_HEADERS["User-Agent"]
+        assert "Chrome/" in BROWSER_HEADERS["User-Agent"]
+
+        failed = MagicMock(status_code=502, text="bad gateway", headers={})
+        ok = MagicMock(status_code=200, content=_make_fake_zip_png(64, 64), headers={})
+        payload = NovelAIRawPayload(input="p", model="nai-diffusion-4-5-full", parameters={})
+        try:
+            with patch.object(client._provider._client, "post", new_callable=AsyncMock, side_effect=[failed, ok]) as mock_post,                     patch("asyncio.sleep", new_callable=AsyncMock):
+                await client.generate_raw(payload)
+        finally:
+            await client.close()
+
+        sent = [call.kwargs["headers"] for call in mock_post.call_args_list]
+        assert [h["Authorization"] for h in sent] == ["Bearer test_token_123"] * 2
+        assert re.fullmatch(r"[A-Za-z0-9]{6}", sent[0]["x-correlation-id"])
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", sent[0]["x-initiated-at"])
+        assert sent[0]["x-correlation-id"] != sent[1]["x-correlation-id"]
+        assert mock_post.call_args.kwargs["json"]["use_new_shared_trial"] is True
 
     @pytest.mark.asyncio
     async def test_init_missing_auth(self, monkeypatch, tmp_path):
@@ -409,7 +441,7 @@ class TestNovelAIRawTransport:
             model="nai-diffusion-4-5-full",
             action="generate",
             parameters={
-                "params_version": 3,
+                "params_version": 4,
                 "width": 832,
                 "height": 1216,
                 "seed": 123,
@@ -556,7 +588,7 @@ class TestInpaint:
         assert first_payload["action"] == "infill"
         assert first_payload["parameters"]["seed"] == 12
         assert first_payload["parameters"]["add_original_image"] is True
-        assert first_payload["parameters"]["params_version"] == 3
+        assert first_payload["parameters"]["params_version"] == 4
         assert first_payload["parameters"]["strength"] == 0.55
         assert first_payload["parameters"]["noise"] == 0.12
         assert first_payload["parameters"]["inpaintImg2ImgStrength"] == 0.82
@@ -751,8 +783,8 @@ class TestBuildParams:
         assert params["v4_prompt"]["caption"]["base_caption"] == "test pos"
         assert params["v4_negative_prompt"]["caption"]["base_caption"] == "test neg"
         assert params["ucPreset"] == 3
-        # V4 model should now use params_version=3
-        assert params["params_version"] == 3
+        # 所有模型都和官网一样用 params_version=4
+        assert params["params_version"] == 4
 
     def test_smea_enabled(self):
         provider = _make_provider()
@@ -790,7 +822,7 @@ class TestBuildParams:
             smea="none", model="nai-diffusion-5-full",
             extra={"variety": True},
         )
-        assert params["params_version"] == 3
+        assert params["params_version"] == 4
         # V5 forces karras noise schedule
         assert params["noise_schedule"] == "karras"
         # V5 string presets
@@ -833,7 +865,7 @@ class TestBuildParams:
             smea="none", model="nai-diffusion-4-5-full",
             extra={"variety": True},
         )
-        assert params["params_version"] == 3
+        assert params["params_version"] == 4
         # V4.5 retains native scheduler if requested
         assert params["noise_schedule"] == "native"
         # V4.5 uses legacy ucPreset int and qualityToggle

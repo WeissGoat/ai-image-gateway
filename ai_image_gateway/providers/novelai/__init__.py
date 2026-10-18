@@ -1,3 +1,4 @@
+from .browser import BROWSER_HEADERS, trace_headers
 from .facade import NovelAIFacadeProvider, NovelAIProvider
 from .payloads import (
     AUTH_URL,
@@ -17,6 +18,7 @@ from .raw_client import NovelAIRawClient, _argon_hash, _get_access_key
 __all__ = [
     "AUTH_URL",
     "BASE_URL",
+    "BROWSER_HEADERS",
     "MODELS",
     "NovelAIFacadeProvider",
     "NovelAIProvider",
@@ -31,4 +33,5 @@ __all__ = [
     "_mask_to_novelai_inpaint_base64",
     "_novelai_inpaint_model",
     "_prepare_inpaint_source_image",
+    "trace_headers",
 ]
