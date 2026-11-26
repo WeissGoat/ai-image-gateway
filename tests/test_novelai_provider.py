@@ -543,6 +543,79 @@ class TestNovelAIRawTransport:
 
         await client.close()
 
+    @pytest.mark.asyncio
+    async def test_generate_raw_429_respects_retry_after_header(self, monkeypatch):
+        client = _make_raw_client()
+        client._provider._retry = 2
+        client._provider._retry_interval = 8.0
+        await client.initialize()
+
+        payload = NovelAIRawPayload(
+            input="raw prompt",
+            model="nai-diffusion-4-5-full",
+            action="generate",
+            parameters={"seed": 123, "width": 1024, "height": 1024},
+        )
+        first_response = MagicMock()
+        first_response.status_code = 429
+        first_response.text = "rate limited"
+        first_response.headers = {"Retry-After": "17"}
+        second_response = MagicMock()
+        second_response.status_code = 200
+        second_response.content = _make_fake_zip_png()
+        second_response.headers = {}
+        sleep = AsyncMock()
+        monkeypatch.setattr("asyncio.sleep", sleep)
+
+        with patch.object(
+            client._provider._client,
+            "post",
+            new_callable=AsyncMock,
+            side_effect=[first_response, second_response],
+        ):
+            await client.generate_raw(payload)
+
+        sleep.assert_awaited_once_with(17.0)
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_generate_raw_429_uses_exponential_backoff_with_jitter(self, monkeypatch):
+        from ai_image_gateway.errors import ProviderError
+
+        client = _make_raw_client()
+        client._provider._retry = 3
+        client._provider._retry_interval = 8.0
+        await client.initialize()
+
+        payload = NovelAIRawPayload(
+            input="raw prompt",
+            model="nai-diffusion-4-5-full",
+            action="generate",
+            parameters={"seed": 123, "width": 1024, "height": 1024},
+        )
+        rate_limit_resp = MagicMock()
+        rate_limit_resp.status_code = 429
+        rate_limit_resp.text = "rate limited"
+        rate_limit_resp.headers = {}
+        sleep = AsyncMock()
+        monkeypatch.setattr("asyncio.sleep", sleep)
+
+        with patch.object(
+            client._provider._client,
+            "post",
+            new_callable=AsyncMock,
+            side_effect=[rate_limit_resp, rate_limit_resp, rate_limit_resp],
+        ):
+            with pytest.raises(ProviderError, match="Rate limited"):
+                await client.generate_raw(payload)
+
+        assert sleep.await_count == 2
+        first_wait = sleep.await_args_list[0].args[0]
+        second_wait = sleep.await_args_list[1].args[0]
+        assert 8.5 <= first_wait <= 10.5
+        assert 16.5 <= second_wait <= 18.5
+        await client.close()
+
 
 class TestInpaint:
     @pytest.mark.asyncio

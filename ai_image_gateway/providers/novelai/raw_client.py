@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
+import random
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from hashlib import blake2b
 from typing import Any
 
@@ -16,6 +20,42 @@ from ...errors import ProviderError, RateLimitError
 from .browser import BROWSER_HEADERS, trace_headers
 from .decode import extract_zip_images
 from .payloads import AUTH_URL, BASE_URL
+
+
+def _parse_retry_after_seconds(headers: Any) -> float | None:
+    if not headers:
+        return None
+    raw_value: Any = None
+    if hasattr(headers, "get"):
+        raw_value = headers.get("Retry-After")
+        if raw_value is None:
+            raw_value = headers.get("retry-after")
+    if raw_value is None and hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                raw_value = value
+                break
+    if raw_value is None:
+        return None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        delta = (target - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(delta):
+            return None
+        return max(1.0, min(120.0, round(delta, 2)))
+    if not math.isfinite(numeric):
+        return None
+    return max(1.0, min(120.0, numeric))
 
 
 def _argon_hash(email: str, password: str, size: int, domain: str) -> str:
@@ -137,7 +177,7 @@ class _NovelAITransportProvider:
                 )
 
                 if resp.status_code == 429:
-                    wait = self._retry_wait_seconds(attempt, default=float(attempt * 5))
+                    wait = self._rate_limit_wait_seconds(attempt, resp.headers)
                     retry_records.append(
                         RetryRecord(
                             attempt=attempt,
@@ -223,6 +263,19 @@ class _NovelAITransportProvider:
 
         message = str(last_error or ProviderError(self.name, "All retries exhausted"))
         raise ProviderError(self.name, f"{message}; retry_records={retry_records!r}")
+
+    def _rate_limit_wait_seconds(self, attempt: int, headers: Any) -> float:
+        hint = _parse_retry_after_seconds(headers)
+        if hint is not None:
+            return hint
+        if self._retry_interval is not None:
+            base = max(0.0, float(self._retry_interval))
+            if base == 0.0:
+                return 0.0
+            backoff = min(60.0, base * (2 ** (attempt - 1)))
+        else:
+            backoff = min(60.0, float(5 * (2 ** (attempt - 1))))
+        return round(backoff + random.uniform(0.5, 2.5), 2)
 
     def _retry_wait_seconds(self, attempt: int, *, default: float) -> float:
         if self._retry_interval is None:
