@@ -1,6 +1,7 @@
 """让请求看起来和 novelai.net 官网前端发的一样。
 
-按官网（Chrome 155，Windows）实际抓到的请求整理；Chrome 升级后连同 sec-ch-ua 一起改版本号。
+按官网（Chrome 152，Windows）实际抓到的请求整理；
+版本号须与 curl_cffi 的默认 Chrome 指纹版本保持一致，升级时连同 sec-ch-ua 一起改。
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ import random
 import string
 from datetime import datetime, timezone
 
-CHROME_VERSION = "155"
+CHROME_VERSION = "152"
 
 BROWSER_HEADERS: dict[str, str] = {
     "Accept": "*/*",
@@ -19,7 +20,7 @@ BROWSER_HEADERS: dict[str, str] = {
     "Origin": "https://novelai.net",
     "Referer": "https://novelai.net/",
     "Priority": "u=1, i",
-    "Sec-Ch-Ua": f'"Google Chrome";v="{CHROME_VERSION}", "Chromium";v="{CHROME_VERSION}", "Not(A:Brand";v="24"',
+    "Sec-Ch-Ua": f'"Google Chrome";v="{CHROME_VERSION}", "Chromium";v="{CHROME_VERSION}", "Not?A_Brand";v="24"',
     "Sec-Ch-Ua-Mobile": "?0",
     "Sec-Ch-Ua-Platform": '"Windows"',
     "Sec-Fetch-Dest": "empty",

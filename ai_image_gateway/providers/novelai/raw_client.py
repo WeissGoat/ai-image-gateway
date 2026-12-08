@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import math
 import random
@@ -20,6 +21,55 @@ from ...errors import ProviderError, RateLimitError
 from .browser import BROWSER_HEADERS, trace_headers
 from .decode import extract_zip_images
 from .payloads import AUTH_URL, BASE_URL
+
+try:
+    from curl_cffi import CurlMime
+    from curl_cffi import requests as curl_requests
+    from curl_cffi.requests.exceptions import Timeout as CurlTimeoutException
+except ImportError:  # pragma: no cover - fallback tested via monkeypatch
+    CurlMime = None  # type: ignore[assignment]
+    curl_requests = None  # type: ignore[assignment]
+    CurlTimeoutException = None  # type: ignore[assignment]
+
+# 显式传输层开关：默认启用 curl_cffi 浏览器 TLS/HTTP2 指纹；设 "httpx" 可切回原实现
+DEFAULT_NOVELAI_TRANSPORT = "curl_cffi"
+DEFAULT_NOVELAI_IMPERSONATE = "chrome"
+
+_TIMEOUT_EXCEPTIONS: tuple[type[Exception], ...] = (
+    (httpx.TimeoutException, CurlTimeoutException)
+    if CurlTimeoutException is not None
+    else (httpx.TimeoutException,)
+)
+
+
+def _has_h2() -> bool:
+    try:
+        import h2  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _build_curl_mime(files: list[tuple[str, tuple[str, bytes, str]]]) -> Any:
+    if CurlMime is None:
+        raise RuntimeError("curl_cffi.CurlMime is unavailable")
+
+    class _TrackedCurlMime(CurlMime):  # type: ignore[misc, valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self.parts_meta: list[tuple[str, tuple[str, bytes, str]]] = []
+
+    mp = _TrackedCurlMime()
+    for field_name, file_tuple in files:
+        filename, data, content_type = file_tuple
+        mp.addpart(
+            name=field_name,
+            filename=filename,
+            data=data,
+            content_type=content_type,
+        )
+        mp.parts_meta.append((field_name, file_tuple))
+    return mp
 
 
 def _parse_retry_after_seconds(headers: Any) -> float | None:
@@ -92,16 +142,37 @@ class _NovelAITransportProvider:
     def __init__(self, config: ProviderConfig) -> None:
         self._config = config
         self._access_token = ""
-        self._client: httpx.AsyncClient | None = None
+        self._client: Any = None
         settings = self._config.settings
         self._base_url: str = settings.get("base_url", BASE_URL)
         self._timeout: int = settings.get("timeout", 120)
         self._retry: int = settings.get("retry", 3)
         self._retry_interval: float | None = settings.get("retry_interval")
+        self._transport_mode: str = str(
+            settings.get("transport") or DEFAULT_NOVELAI_TRANSPORT
+        ).strip().lower()
+        self._impersonate: str = str(
+            settings.get("impersonate") or DEFAULT_NOVELAI_IMPERSONATE
+        ).strip()
+        self._active_transport: str = "httpx"
         # 默认按官网前端的请求头发；settings.headers 可以覆盖或追加，Authorization 仍由本类设置
         self._headers: dict[str, str] = {**BROWSER_HEADERS, **dict(settings.get("headers") or {})}
 
+    def _resolve_transport_mode(self) -> str:
+        if self._transport_mode == "curl_cffi":
+            if curl_requests is not None and CurlMime is not None:
+                return "curl_cffi"
+            logger.warning("[NovelAI] curl_cffi is unavailable, falling back to httpx")
+            return "httpx"
+        if self._transport_mode == "httpx":
+            return "httpx"
+        raise ProviderError(
+            self.name,
+            f"Unsupported NovelAI transport: {self._transport_mode!r}",
+        )
+
     async def initialize(self) -> None:
+        self._active_transport = self._resolve_transport_mode()
         auth = self._config.auth
         access_token = resolve_novelai_access_token(
             auth.get("access_token"),
@@ -119,12 +190,35 @@ class _NovelAITransportProvider:
                 self.name,
                 "No valid auth config. Provide access_token, NAI_ACCESS_TOKEN, client_py_path, access_key, or username+password.",
             )
-        self._client = httpx.AsyncClient(timeout=self._timeout, headers=self._headers)
-        logger.info("[NovelAI] Initialized raw transport")
+        if self._active_transport == "curl_cffi":
+            assert curl_requests is not None
+            self._client = curl_requests.AsyncSession(
+                impersonate=self._impersonate,
+                default_headers=False,
+                headers=self._headers,
+                timeout=self._timeout,
+            )
+            logger.info(
+                "[NovelAI] Initialized raw transport (curl_cffi, impersonate={})",
+                self._impersonate,
+            )
+        else:
+            http2_enabled = _has_h2()
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                headers=self._headers,
+                http2=http2_enabled,
+            )
+            logger.info("[NovelAI] Initialized raw transport (httpx, http2={})", http2_enabled)
 
     async def close(self) -> None:
         if self._client is not None:
-            await self._client.aclose()
+            if hasattr(self._client, "aclose"):
+                await self._client.aclose()
+            elif hasattr(self._client, "close"):
+                res = self._client.close()
+                if inspect.isawaitable(res):
+                    await res
             self._client = None
         logger.info("[NovelAI] Closed raw transport")
 
@@ -168,13 +262,20 @@ class _NovelAITransportProvider:
                 }
                 if files is None:
                     request_kwargs["json"] = payload.model_dump()
+                elif self._active_transport == "curl_cffi":
+                    request_kwargs["multipart"] = _build_curl_mime(files)
                 else:
                     request_kwargs["files"] = files
 
-                resp = await self._client.post(
-                    f"{self._base_url}/ai/generate-image",
-                    **request_kwargs,
-                )
+                mp_handle = request_kwargs.get("multipart")
+                try:
+                    resp = await self._client.post(
+                        f"{self._base_url}/ai/generate-image",
+                        **request_kwargs,
+                    )
+                finally:
+                    if mp_handle is not None and hasattr(mp_handle, "close"):
+                        mp_handle.close()
 
                 if resp.status_code == 429:
                     wait = self._rate_limit_wait_seconds(attempt, resp.headers)
@@ -244,7 +345,7 @@ class _NovelAITransportProvider:
                         )
                     )
                     break
-            except httpx.TimeoutException as exc:
+            except _TIMEOUT_EXCEPTIONS as exc:
                 retryable = attempt < self._retry
                 wait = self._retry_wait_seconds(attempt, default=2.0) if retryable else None
                 last_error = ProviderError(self.name, f"Timeout: {exc}", exc)
@@ -259,7 +360,8 @@ class _NovelAITransportProvider:
                 if not retryable:
                     break
                 logger.warning("[NovelAI] Raw transport timeout on attempt {}/{}", attempt, self._retry)
-                await asyncio.sleep(wait)
+                if wait is not None:
+                    await asyncio.sleep(wait)
 
         message = str(last_error or ProviderError(self.name, "All retries exhausted"))
         raise ProviderError(self.name, f"{message}; retry_records={retry_records!r}")
@@ -283,15 +385,34 @@ class _NovelAITransportProvider:
         return max(0.0, float(self._retry_interval))
 
     async def _login(self, access_key: str) -> str:
-        async with httpx.AsyncClient(timeout=30, headers=self._headers) as client:
-            resp = await client.post(
-                f"{AUTH_URL}/user/login",
-                json={"key": access_key},
-                headers=trace_headers(),
-            )
-            if resp.status_code != 200:
-                raise ProviderError(self.name, f"Login failed: {resp.status_code} {resp.text}")
-            return resp.json()["accessToken"]
+        mode = self._resolve_transport_mode()
+        if mode == "curl_cffi":
+            assert curl_requests is not None
+            async with curl_requests.AsyncSession(
+                impersonate=self._impersonate,
+                default_headers=False,
+                headers=self._headers,
+                timeout=30,
+            ) as client:
+                resp = await client.post(
+                    f"{AUTH_URL}/user/login",
+                    json={"key": access_key},
+                    headers=trace_headers(),
+                )
+        else:
+            async with httpx.AsyncClient(
+                timeout=30,
+                headers=self._headers,
+                http2=_has_h2(),
+            ) as client:
+                resp = await client.post(
+                    f"{AUTH_URL}/user/login",
+                    json={"key": access_key},
+                    headers=trace_headers(),
+                )
+        if resp.status_code != 200:
+            raise ProviderError(self.name, f"Login failed: {resp.status_code} {resp.text}")
+        return resp.json()["accessToken"]
 
 
 class NovelAIRawClient:

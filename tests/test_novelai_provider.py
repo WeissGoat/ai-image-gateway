@@ -88,17 +88,23 @@ def _make_raw_client(access_token: str = "test_token_123") -> NovelAIRawClient:
     return NovelAIRawClient(config)
 
 
+def _extract_multipart_parts(call) -> list[tuple[str, tuple[str, bytes, str]]]:
+    if "files" in call.kwargs:
+        return call.kwargs["files"]
+    if "multipart" in call.kwargs and hasattr(call.kwargs["multipart"], "parts_meta"):
+        return call.kwargs["multipart"].parts_meta
+    raise AssertionError("multipart payload not found in call kwargs")
+
+
 def _multipart_request_json(call) -> dict:
-    files = call.kwargs["files"]
-    for field_name, file_tuple in files:
+    for field_name, file_tuple in _extract_multipart_parts(call):
         if field_name == "request":
             return json.loads(file_tuple[1].decode("utf-8"))
     raise AssertionError("multipart request part not found")
 
 
 def _multipart_png(call, field: str) -> Image.Image:
-    files = call.kwargs["files"]
-    for field_name, file_tuple in files:
+    for field_name, file_tuple in _extract_multipart_parts(call):
         if field_name == field:
             return Image.open(io.BytesIO(file_tuple[1]))
     raise AssertionError(f"multipart {field} part not found")
@@ -949,3 +955,137 @@ class TestBuildParams:
         assert "straight_alpha" not in params
         # variety enabled should calculate skip_cfg_above_sigma for V4.5
         assert "skip_cfg_above_sigma" in params
+
+
+class TestNovelAITransportFingerprint:
+    @pytest.mark.asyncio
+    async def test_raw_client_defaults_to_curl_cffi_chrome_152_without_nav_headers(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from curl_cffi import requests as creq
+
+        captured_headers: list[dict[str, str]] = []
+        fake_zip = _make_fake_zip_png(64, 64)
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                _ = self.rfile.read(length)
+                captured_headers.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.end_headers()
+                self.wfile.write(fake_zip)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "test_token_123"},
+            settings={"base_url": f"http://127.0.0.1:{port}", "retry": 1},
+        ))
+        try:
+            await client.initialize()
+            assert isinstance(client._provider._client, creq.AsyncSession)
+            assert client._provider._active_transport == "curl_cffi"
+
+            payload = NovelAIRawPayload(
+                input="raw prompt",
+                model="nai-diffusion-4-5-full",
+                action="generate",
+                parameters={"seed": 123},
+            )
+            res = await client.generate_raw(payload)
+            assert len(res.images) == 1
+
+            png_bytes = _make_png_bytes(64, 64)
+            mp_res = await client.generate_multipart(
+                payload,
+                image_bytes=png_bytes,
+                mask_bytes=png_bytes,
+            )
+            assert len(mp_res.images) == 1
+        finally:
+            await client.close()
+            srv.shutdown()
+
+        assert len(captured_headers) == 2
+        for hdrs in captured_headers:
+            assert "Chrome/152.0.0.0" in hdrs["user-agent"]
+            assert '"152"' in hdrs["sec-ch-ua"]
+            assert hdrs["sec-fetch-site"] == "same-site"
+            assert hdrs["sec-fetch-mode"] == "cors"
+            assert hdrs["sec-fetch-dest"] == "empty"
+            assert "upgrade-insecure-requests" not in hdrs
+            assert "sec-fetch-user" not in hdrs
+
+    @pytest.mark.asyncio
+    async def test_raw_client_explicit_httpx_transport_switch(self):
+        import httpx
+
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "test_token_123"},
+            settings={"transport": "httpx"},
+        ))
+        await client.initialize()
+        try:
+            assert client._provider._active_transport == "httpx"
+            assert isinstance(client._provider._client, httpx.AsyncClient)
+        finally:
+            await client.close()
+
+    @pytest.mark.asyncio
+    async def test_raw_client_falls_back_to_httpx_when_curl_cffi_unavailable(self, monkeypatch):
+        import httpx
+        from ai_image_gateway.providers.novelai import raw_client as rc
+
+        monkeypatch.setattr(rc, "curl_requests", None)
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "test_token_123"},
+            settings={},
+        ))
+        await client.initialize()
+        try:
+            assert client._provider._active_transport == "httpx"
+            assert isinstance(client._provider._client, httpx.AsyncClient)
+        finally:
+            await client.close()
+
+    @pytest.mark.asyncio
+    async def test_raw_client_curl_timeout_triggers_retry(self, monkeypatch):
+        from curl_cffi.requests.exceptions import Timeout as CurlTimeout
+
+        client = _make_raw_client()
+        client._provider._retry = 2
+        await client.initialize()
+
+        payload = NovelAIRawPayload(
+            input="raw prompt",
+            model="nai-diffusion-4-5-full",
+            action="generate",
+            parameters={"seed": 123},
+        )
+        ok_resp = MagicMock(status_code=200, content=_make_fake_zip_png(), headers={})
+        sleep = AsyncMock()
+        monkeypatch.setattr("asyncio.sleep", sleep)
+
+        try:
+            with patch.object(
+                client._provider._client,
+                "post",
+                new_callable=AsyncMock,
+                side_effect=[CurlTimeout("timed out"), ok_resp],
+            ) as mock_post:
+                res = await client.generate_raw(payload)
+            assert mock_post.call_count == 2
+            assert len(res.images) == 1
+            sleep.assert_awaited_once_with(2.0)
+        finally:
+            await client.close()
