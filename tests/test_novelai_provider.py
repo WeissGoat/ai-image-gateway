@@ -1089,3 +1089,35 @@ class TestNovelAITransportFingerprint:
             sleep.assert_awaited_once_with(2.0)
         finally:
             await client.close()
+
+    @pytest.mark.asyncio
+    async def test_raw_client_uses_clean_relay_headers_for_third_party_relay(self):
+        client = NovelAIRawClient(ProviderConfig(
+            enabled=True,
+            auth={"access_token": "skr_test_relay_key"},
+            settings={"base_url": "https://relay.tenshimomone.com", "retry": 1},
+        ))
+        await client.initialize()
+        try:
+            assert client._provider._use_relay_headers is True
+            hdrs = {k.lower(): v for k, v in client._provider._client.headers.items()}
+            assert "origin" not in hdrs
+            assert "referer" not in hdrs
+            assert "sec-fetch-site" not in hdrs
+            assert "application/zip" in hdrs.get("accept", "")
+
+            ok_resp = MagicMock(status_code=200, content=_make_fake_zip_png(), headers={})
+            payload = NovelAIRawPayload(
+                input="1girl",
+                model="nai-diffusion-4-5-full",
+                action="generate",
+                parameters={"seed": 1},
+            )
+            with patch.object(client._provider._client, "post", new_callable=AsyncMock, return_value=ok_resp) as mock_post:
+                await client.generate_raw(payload)
+
+            assert mock_post.call_args.args[0] == "https://relay.tenshimomone.com/ai/generate-image"
+            req_hdrs = mock_post.call_args.kwargs["headers"]
+            assert req_hdrs == {"Authorization": "Bearer skr_test_relay_key"}
+        finally:
+            await client.close()

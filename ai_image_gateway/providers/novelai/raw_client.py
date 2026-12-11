@@ -18,7 +18,7 @@ from ...auth import resolve_novelai_access_token
 from ...config import ProviderConfig
 from ...contracts import NovelAIRawPayload, NovelAIRawResult, RetryRecord
 from ...errors import ProviderError, RateLimitError
-from .browser import BROWSER_HEADERS, trace_headers
+from .browser import BROWSER_HEADERS, RELAY_DEFAULT_HEADERS, is_relay_base_url, trace_headers
 from .decode import extract_zip_images
 from .payloads import AUTH_URL, BASE_URL
 
@@ -155,8 +155,20 @@ class _NovelAITransportProvider:
             settings.get("impersonate") or DEFAULT_NOVELAI_IMPERSONATE
         ).strip()
         self._active_transport: str = "httpx"
-        # 默认按官网前端的请求头发；settings.headers 可以覆盖或追加，Authorization 仍由本类设置
-        self._headers: dict[str, str] = {**BROWSER_HEADERS, **dict(settings.get("headers") or {})}
+        # header_profile: "auto"（默认：官网用全套浏览器头，第三方中转用纯净接口头避免跨域白名单拒绝）、
+        # "official"（强制官网浏览器头）、"relay"（强制纯净中转头）
+        self._header_profile: str = str(settings.get("header_profile") or "auto").strip().lower()
+        self._use_relay_headers: bool = self._resolve_use_relay_headers()
+        base_headers = RELAY_DEFAULT_HEADERS if self._use_relay_headers else BROWSER_HEADERS
+        # settings.headers 可以覆盖或追加，Authorization 仍由本类设置
+        self._headers: dict[str, str] = {**base_headers, **dict(settings.get("headers") or {})}
+
+    def _resolve_use_relay_headers(self) -> bool:
+        if self._header_profile == "relay":
+            return True
+        if self._header_profile == "official":
+            return False
+        return is_relay_base_url(self._base_url)
 
     def _resolve_transport_mode(self) -> str:
         if self._transport_mode == "curl_cffi":
@@ -254,8 +266,11 @@ class _NovelAITransportProvider:
 
         for attempt in range(1, self._retry + 1):
             try:
-                # 每次尝试都是一次新请求，和官网一样各带一个新的 correlation id
-                headers = {**trace_headers(), "Authorization": f"Bearer {self._access_token}"}
+                # 官网前端每次尝试带新的 correlation id；第三方中转仅发送干净的鉴权头
+                if self._use_relay_headers:
+                    headers = {"Authorization": f"Bearer {self._access_token}"}
+                else:
+                    headers = {**trace_headers(), "Authorization": f"Bearer {self._access_token}"}
                 request_kwargs: dict[str, Any] = {
                     "headers": headers,
                     "timeout": self._timeout,

@@ -9,8 +9,29 @@ from __future__ import annotations
 import random
 import string
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 CHROME_VERSION = "152"
+
+_OFFICIAL_OR_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "novelai.local"})
+
+RELAY_DEFAULT_HEADERS: dict[str, str] = {
+    "Accept": "application/zip, application/json",
+}
+
+
+def is_relay_base_url(base_url: str | None) -> bool:
+    """判断 base_url 是否为第三方中转站（非 novelai.net 官网且非本地测试回环）。"""
+    if not base_url:
+        return False
+    host = (urlparse(str(base_url).strip()).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "novelai.net" or host.endswith(".novelai.net"):
+        return False
+    if host in _OFFICIAL_OR_LOCAL_HOSTS or host.endswith(".local") or host.endswith(".invalid"):
+        return False
+    return True
 
 BROWSER_HEADERS: dict[str, str] = {
     "Accept": "*/*",
